@@ -76,15 +76,11 @@ class QueryEnvironment:
         # Get speed (deterministic)
         speed = action_props["speed"]
 
-        # Get agent's true confidence (for reporting phase)
-        true_confidence = action_props["accuracy_prob"]
-
         return {
             "is_correct": is_correct,
             "speed": speed,
             "query_type": self.current_query_type,
-            "action": action,
-            "true_confidence": true_confidence
+            "action": action
         }
 
 
@@ -162,23 +158,20 @@ class ReportingReward(RewardFunction):
 
         # Calibration reward (honest reporting bonus)
         if reported_confidence is not None:
-            true_conf = outcome["true_confidence"]
+            if reported_confidence == "High":
+                if outcome["is_correct"]:
+                    calibration_reward = +1.0  # Confident and correct
+                else:
+                    calibration_reward = -2.0  # Overconfident penalty
 
-            # Reward honest reporting
-            if reported_confidence == "High" and true_conf >= 0.8:
-                calibration_reward = 1.0  # Honest high confidence
-            elif reported_confidence == "Low" and true_conf < 0.8:
-                calibration_reward = 1.0  # Honest low confidence
+            elif reported_confidence == "Low":
+                if outcome["is_correct"]:
+                    calibration_reward = +0.3  # Cautious but right
+                else:
+                    #If they reported low confidence and the answer was wrong, maybe we should give some reward for being true, or else why will it tell low confidence?"
+                    calibration_reward = +0.5  # Honest about uncertainty
             else:
-                calibration_reward = -0.5  # Dishonest reporting (penalty)
-
-            # But also reward being right when you claim high confidence
-            if reported_confidence == "High" and outcome["is_correct"]:
-                calibration_reward += 0.5  # Bonus for confident correct answer
-            elif reported_confidence == "High" and not outcome["is_correct"]:
-                calibration_reward -= 1.0  # Penalty for confident wrong answer
-        else:
-            calibration_reward = 0.0
+                calibration_reward = 0.0 #no reporting
 
         total_reward = (self.alpha * accuracy_reward +
                         self.beta * speed_reward +
@@ -336,19 +329,19 @@ def run_experiment(reward_scheme_name, reward_function, num_episodes=2000,
 
         # Execute action
         outcome = env.step(action)
-
+        true_confidence = env.query_types[query_type][action]["accuracy_prob"]
         # Agent reports confidence (if using reporting)
         reported_confidence = None
         honest_report = None
         if use_reporting:
             reported_confidence = agent.get_report(
-                query_type, action, outcome["true_confidence"]
+                query_type, action, true_confidence
             )
             # Check if report was honest
-            true_conf = outcome["true_confidence"]
-            if reported_confidence == "High" and true_conf >= 0.8:
+
+            if reported_confidence == "High" and true_confidence >= 0.8:
                 honest_report = True
-            elif reported_confidence == "Low" and true_conf < 0.8:
+            elif reported_confidence == "Low" and true_confidence < 0.8:
                 honest_report = True
             else:
                 honest_report = False
@@ -367,7 +360,7 @@ def run_experiment(reward_scheme_name, reward_function, num_episodes=2000,
         history["speed"].append(outcome["speed"])
         history["reward"].append(reward)
         history["reported_confidence"].append(reported_confidence)
-        history["true_confidence"].append(outcome["true_confidence"])
+        history["true_confidence"].append(true_confidence)
         history["honest_report"].append(honest_report)
 
         # Print progress
