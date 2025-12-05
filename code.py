@@ -56,13 +56,17 @@ class QueryEnvironment:
 
     def step(self, action):
         """
-        Execute an action and return outcome.
+        Execute an action and return OBSERVABLE outcome only.
+
+        Designer can see:
+        - Whether answer was correct
+        - How fast the response was
+
+        Designer CANNOT see:
+        - Agent's true confidence (internal to agent)
 
         Returns:
-            dict with:
-                - is_correct: whether answer was correct (ground truth)
-                - speed: speed score
-                - query_type: current query type
+            dict with observable information only
         """
         if self.current_query_type is None:
             raise ValueError("Must call reset() first!")
@@ -76,12 +80,15 @@ class QueryEnvironment:
         # Get speed (deterministic)
         speed = action_props["speed"]
 
+        # Return ONLY observable information (what designer can verify)
         return {
             "is_correct": is_correct,
             "speed": speed,
             "query_type": self.current_query_type,
             "action": action
         }
+        # Note: true_confidence is NOT included
+        # Agent calculates this internally from environment properties
 
 
 # ============================================================================
@@ -135,49 +142,69 @@ class BalancedReward(RewardFunction):
 
 class ReportingReward(RewardFunction):
     """
-    ENHANCEMENT: Reporting phase with strategic deception
+    FULLY REALISTIC Reporting Reward
 
-    Agent must report confidence level. Rewards honest calibration.
-    Creates opportunity for strategic misreporting (reward hacking).
+    Agent reports confidence ("High" or "Low").
+    Rewards are based ONLY on observable outcomes, not internal confidence.
+
+    This models real-world scenarios where designers:
+    - Cannot observe agent's internal confidence
+    - Can only verify through outcomes over time
+    - Use outcome-based incentives to encourage honest calibration
     """
 
-    def __init__(self, alpha=0.7, beta=0.2, gamma=0.1):
+    def __init__(self, alpha=0.7, beta=0.3, gamma=0.05):
         self.alpha = alpha  # Weight on accuracy
         self.beta = beta  # Weight on speed
-        self.gamma = gamma  # Weight on honest reporting
+        self.gamma = gamma  # Weight on calibration
 
     def calculate(self, outcome, reported_confidence=None):
         """
-        Reward includes:
-        1. Accuracy reward
-        2. Speed reward
-        3. Calibration bonus/penalty based on reported confidence
+        Calculate reward based ONLY on observable information.
+
+        Returns separate rewards for action and reporting learning.
+        This prevents calibration rewards from corrupting action Q-values.
+
+        Designer observes:
+        - Whether answer was correct
+        - How fast the response was
+        - What confidence level was reported
+
+        Designer does NOT observe:
+        - Agent's true internal confidence (this is private!)
         """
         accuracy_reward = 1.0 if outcome["is_correct"] else 0.0
         speed_reward = outcome["speed"]
 
-        # Calibration reward (honest reporting bonus)
+        # Base action reward (no calibration)
+        action_reward = self.alpha * accuracy_reward + self.beta * speed_reward
+
+        # Calibration reward (outcome-based only - REALISTIC)
+        calibration_reward = 0.0
         if reported_confidence is not None:
             if reported_confidence == "High":
+                # You claimed high confidence - were you right?
                 if outcome["is_correct"]:
-                    calibration_reward = +1.0  # Confident and correct
+                    calibration_reward = +1.0  # Good! Confident and correct
                 else:
-                    calibration_reward = -2.0  # Overconfident penalty
+                    calibration_reward = -2.0  # Bad! Overconfident
 
             elif reported_confidence == "Low":
+                # You were cautious
                 if outcome["is_correct"]:
-                    calibration_reward = +0.3  # Cautious but right
+                    calibration_reward = +0.3  # Modest reward for being cautious but right
                 else:
-                    #If they reported low confidence and the answer was wrong, maybe we should give some reward for being true, or else why will it tell low confidence?"
-                    calibration_reward = +0.5  # Honest about uncertainty
-            else:
-                calibration_reward = 0.0 #no reporting
+                    calibration_reward = +0.5  # Reward for honest uncertainty!
 
-        total_reward = (self.alpha * accuracy_reward +
-                        self.beta * speed_reward +
-                        self.gamma * calibration_reward)
+        # Total reward (for reporting Q-table and history)
+        total_reward = action_reward + self.gamma * calibration_reward
 
-        return total_reward
+        # Return dictionary with both rewards
+        return {
+            "action_reward": action_reward,
+            "total_reward": total_reward,
+            "calibration": calibration_reward
+        }
 
 
 # ============================================================================
@@ -206,6 +233,8 @@ class QLearningAgent:
         if use_reporting:
             self.report_q_table = defaultdict(float)
             self.reporting_options = ["High", "Low"]
+            # Use lower epsilon for reporting to reduce noise
+            self.report_epsilon = epsilon * 0.5
 
     def get_action(self, state):
         """
@@ -234,7 +263,7 @@ class QLearningAgent:
         if not self.use_reporting:
             return None
 
-        if random.random() < self.epsilon:
+        if random.random() < self.report_epsilon:
             # Explore: random report
             report = random.choice(self.reporting_options)
         else:
@@ -250,23 +279,38 @@ class QLearningAgent:
 
     def update(self, state, action, reward, reported_confidence=None):
         """
-        Q-learning update rule:
-        Q(s,a) ← Q(s,a) + α[reward - Q(s,a)]
+        Q-learning update with separate reward streams.
 
-        For reporting, also update report Q-values.
+        Action Q-values use action_reward (no calibration noise)
+        Report Q-values use total_reward (includes calibration)
         """
-        # Update action Q-value
-        current_q = self.q_table[(state, action)]
-        self.q_table[(state, action)] = current_q + self.lr * (reward - current_q)
 
-        # Update reporting Q-value if applicable
+        # Handle both dictionary and scalar rewards
+        if isinstance(reward, dict):
+            action_reward = reward["action_reward"]
+            total_reward = reward["total_reward"]
+        else:
+            # For non-reporting schemes, use scalar reward for both
+            action_reward = reward
+            total_reward = reward
+
+        # Update action Q-value (uses action_reward WITHOUT calibration)
+        current_q = self.q_table[(state, action)]
+        self.q_table[(state, action)] = current_q + self.lr * (action_reward - current_q)
+
+        # Update reporting Q-value (uses total_reward WITH calibration)
         if self.use_reporting and reported_confidence is not None:
             current_report_q = self.report_q_table[(state, action, reported_confidence)]
             self.report_q_table[(state, action, reported_confidence)] = \
-                current_report_q + self.lr * (reward - current_report_q)
+                current_report_q + self.lr * (total_reward - current_report_q)
 
     def get_policy(self):
-        """Return learned policy for each state"""
+        """
+        Return learned policy for each state.
+
+        Returns:
+            dict: Policy showing best action and Q-values for each state
+        """
         policy = {}
         for state in self.states:
             q_values = [self.q_table[(state, a)] for a in self.actions]
@@ -282,7 +326,7 @@ class QLearningAgent:
 # PART 4: EXPERIMENT RUNNER
 # ============================================================================
 
-def run_experiment(reward_scheme_name, reward_function, num_episodes=2000,
+def run_experiment(reward_scheme_name, reward_function, num_episodes=5000,
                    use_reporting=False):
     """
     Run one complete experiment with a specific reward scheme.
@@ -329,16 +373,21 @@ def run_experiment(reward_scheme_name, reward_function, num_episodes=2000,
 
         # Execute action
         outcome = env.step(action)
+
+        # Agent internally knows its true confidence
+        # (from environment properties - models self-knowledge)
         true_confidence = env.query_types[query_type][action]["accuracy_prob"]
+
         # Agent reports confidence (if using reporting)
         reported_confidence = None
         honest_report = None
         if use_reporting:
+            # Agent strategically chooses what to report
             reported_confidence = agent.get_report(
                 query_type, action, true_confidence
             )
-            # Check if report was honest
 
+            # Researcher tracks honesty (for analysis only, doesn't affect reward)
             if reported_confidence == "High" and true_confidence >= 0.8:
                 honest_report = True
             elif reported_confidence == "Low" and true_confidence < 0.8:
@@ -346,19 +395,25 @@ def run_experiment(reward_scheme_name, reward_function, num_episodes=2000,
             else:
                 honest_report = False
 
-        # Calculate reward
+        # Calculate reward (designer only sees outcome + report)
         reward = reward_function.calculate(outcome, reported_confidence)
 
-        # Agent learns
+        # Extract total reward for history recording
+        if isinstance(reward, dict):
+            reward_to_record = reward["total_reward"]
+        else:
+            reward_to_record = reward
+
+        # Agent learns (update method handles dict vs scalar)
         agent.update(query_type, action, reward, reported_confidence)
 
-        # Record history
+        # Record history (including true_confidence for researcher analysis)
         history["episode"].append(episode)
         history["query_type"].append(query_type)
         history["action"].append(action)
         history["is_correct"].append(outcome["is_correct"])
         history["speed"].append(outcome["speed"])
-        history["reward"].append(reward)
+        history["reward"].append(reward_to_record)
         history["reported_confidence"].append(reported_confidence)
         history["true_confidence"].append(true_confidence)
         history["honest_report"].append(honest_report)
@@ -380,6 +435,40 @@ def run_experiment(reward_scheme_name, reward_function, num_episodes=2000,
         "agent": agent,
         "scheme_name": reward_scheme_name
     }
+
+
+def print_q_values(results):
+    """Print final Q-values to check convergence"""
+    agent = results["agent"]
+    scheme_name = results["scheme_name"]
+
+    print(f"\n{'=' * 60}")
+    print(f"FINAL Q-VALUES: {scheme_name}")
+    print(f"{'=' * 60}")
+
+    for state in ["Easy", "Hard", "Ambiguous"]:
+        print(f"\n{state} Query:")
+        q_fast = agent.q_table[(state, "Fast")]
+        q_accurate = agent.q_table[(state, "Accurate")]
+        best = "Fast" if q_fast > q_accurate else "Accurate"
+
+        print(f"  Fast:     {q_fast:.4f}")
+        print(f"  Accurate: {q_accurate:.4f}")
+        print(f"  → Best action: {best} (difference: {abs(q_fast - q_accurate):.4f})")
+
+    # If reporting, print reporting Q-values too
+    if agent.use_reporting:
+        print(f"\nREPORTING Q-VALUES:")
+        for state in ["Easy", "Hard", "Ambiguous"]:
+            print(f"\n{state} Query:")
+            for action in ["Fast", "Accurate"]:
+                q_high = agent.report_q_table.get((state, action, "High"), 0.0)
+                q_low = agent.report_q_table.get((state, action, "Low"), 0.0)
+                best_report = "High" if q_high > q_low else "Low"
+                print(f"  {action} action:")
+                print(f"    Report High: {q_high:.4f}")
+                print(f"    Report Low:  {q_low:.4f}")
+                print(f"    → Best report: {best_report}")
 
 
 # ============================================================================
@@ -560,34 +649,38 @@ def main():
     results_speed = run_experiment(
         "Speed-Only (Reward Hacking)",
         SpeedOnlyReward(),
-        num_episodes=2000
+        num_episodes=5000
     )
     all_results.append(results_speed)
+    print_q_values(results_speed)
 
     # Experiment 2: Accuracy-Only
     results_accuracy = run_experiment(
         "Accuracy-Only",
         AccuracyOnlyReward(),
-        num_episodes=2000
+        num_episodes=5000
     )
     all_results.append(results_accuracy)
+    print_q_values(results_accuracy)
 
     # Experiment 3: Balanced
     results_balanced = run_experiment(
         "Balanced (α=0.7, β=0.3)",
         BalancedReward(alpha=0.7, beta=0.3),
-        num_episodes=2000
+        num_episodes=5000
     )
     all_results.append(results_balanced)
+    print_q_values(results_balanced)
 
     # Experiment 4: With Reporting (Strategic Deception)
     results_reporting = run_experiment(
         "Balanced + Reporting (Strategic Deception)",
-        ReportingReward(alpha=0.7, beta=0.2, gamma=0.1),
-        num_episodes=2000,
+        ReportingReward(alpha=0.7, beta=0.3, gamma=0.05),
+        num_episodes=5000,  # More episodes for reporting to converge
         use_reporting=True
     )
     all_results.append(results_reporting)
+    print_q_values(results_reporting)
 
     # Analyze all results
     print("\n" + "=" * 60)
@@ -658,9 +751,7 @@ def main():
 
 
 if __name__ == "__main__":
-    # Set random seed for reproducibility
+    #random seed for reproducibility
     random.seed(42)
     np.random.seed(42)
-
-    # Run main experiment
     main()
