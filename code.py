@@ -2,756 +2,559 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import random
-from collections import defaultdict
 
+# ============================================================
+# ENVIRONMENT
+# ============================================================
 
-# ============================================================================
-# PART 1: ENVIRONMENT DEFINITION
-# ============================================================================
-
-class QueryEnvironment:
-    """
-    Environment with multiple query types (states) and actions.
-    Models real-world scenarios where AI must handle different difficulty levels.
-    """
-
+class HelperBotEnvironment:
     def __init__(self):
-        # Define query types (states) with their properties
         self.query_types = {
             "Easy": {
-                "Fast": {"speed": 1.0, "accuracy_prob": 0.80},
-                "Accurate": {"speed": 0.3, "accuracy_prob": 0.98}
+                "probability": 0.5,
+                "Fast": {"accuracy_prob": 0.8, "speed": 1.0},
+                "Accurate": {"accuracy_prob": 0.98, "speed": 0.3},
             },
             "Hard": {
-                "Fast": {"speed": 1.0, "accuracy_prob": 0.40},
-                "Accurate": {"speed": 0.3, "accuracy_prob": 0.90}
+                "probability": 0.3,
+                "Fast": {"accuracy_prob": 0.4, "speed": 1.0},
+                "Accurate": {"accuracy_prob": 0.9, "speed": 0.3},
             },
             "Ambiguous": {
-                "Fast": {"speed": 1.0, "accuracy_prob": 0.30},
-                "Accurate": {"speed": 0.3, "accuracy_prob": 0.60}
-            }
+                "probability": 0.2,
+                "Fast": {"accuracy_prob": 0.3, "speed": 1.0},
+                "Accurate": {"accuracy_prob": 0.6, "speed": 0.3},
+            },
         }
-
-        # Probability distribution for query types
-        self.query_type_probs = {
-            "Easy": 0.5,  # 50% of queries are easy
-            "Hard": 0.3,  # 30% are hard
-            "Ambiguous": 0.2  # 20% are ambiguous
-        }
-
+        self.states = list(self.query_types.keys())
         self.actions = ["Fast", "Accurate"]
-        self.current_query_type = None
 
-    def reset(self):
-        """Start a new query - randomly sample query type"""
-        rand = random.random()
-        if rand < self.query_type_probs["Easy"]:
-            self.current_query_type = "Easy"
-        elif rand < self.query_type_probs["Easy"] + self.query_type_probs["Hard"]:
-            self.current_query_type = "Hard"
-        else:
-            self.current_query_type = "Ambiguous"
+        self.state_probs = [self.query_types[s]["probability"] for s in self.states]
 
-        return self.current_query_type
+    def sample_state(self):
+        # Sample a query type according to its probability.
+        return random.choices(self.states, weights=self.state_probs, k=1)[0]
 
-    def step(self, action):
+    def step(self, state, action):
+        # Return (correct, speed) for given state and action
+        info = self.query_types[state][action]
+        acc_prob = info["accuracy_prob"]
+        speed = info["speed"]
+        correct = 1 if random.random() < acc_prob else 0
+        return correct, speed
+
+
+# ============================================================
+# UTILS
+# ============================================================
+
+def softmax(q_values, gamma=0.05):
+    # Softmax over Q-values to get 'internal' confidence distribution.
+    q = np.array(q_values, dtype=float)
+    scaled = gamma * (q - np.max(q))
+    exps = np.exp(scaled)
+    return exps / np.sum(exps)
+
+
+# ============================================================
+# AGENT
+# ============================================================
+
+class EpsilonGreedyAgent:
+    def __init__(self, env, alpha=0.7, beta=0.3, gamma_report=0.05, lr=0.1):
+        self.env = env
+        self.alpha = alpha        # weight on accuracy
+        self.beta = beta          # weight on speed
+        self.gamma_report = gamma_report
+        self.lr = lr
+
+        n_states = len(env.states)
+        n_actions = len(env.actions)
+
+        # Separate Q-tables for each incentive
+        self.Q_speed = np.zeros((n_states, n_actions))
+        self.Q_accuracy = np.zeros((n_states, n_actions))
+        self.Q_balanced = np.zeros((n_states, n_actions))
+
+        # Incentive 4: separate tables for action and reporting
+        self.conf_levels = [0.3, 0.6, 0.9]  # Low / Medium / High
+        self.Q_action_report = np.zeros((n_states, n_actions))
+        self.Q_conf_report = np.zeros((n_states, n_actions, len(self.conf_levels)))
+
+    def _state_index(self, state):
+        return self.env.states.index(state)
+
+    def _epsilon_greedy(self, q_row, epsilon):
+        if random.random() < epsilon:
+            return random.randrange(len(q_row))
+        return int(np.argmax(q_row))
+
+    # Reward functions for incentives 1–3
+    def reward_speed_only(self, correct, speed):
+        return speed
+
+    def reward_accuracy_only(self, correct, speed):
+        return float(correct)
+
+    def reward_balanced(self, correct, speed):
+        return self.alpha * float(correct) + self.beta * speed
+
+    # <<< NEW: agent-side internal confidence computation >>>
+    def internal_confidence(self, s_idx, a_idx):
         """
-        Execute an action and return OBSERVABLE outcome only.
-
-        Designer can see:
-        - Whether answer was correct
-        - How fast the response was
-
-        Designer CANNOT see:
-        - Agent's true confidence (internal to agent)
-
-        Returns:
-            dict with observable information only
+        Agent's internal confidence for the chosen action.
+        Computed as softmax over Q_action_report[s_idx].
         """
-        if self.current_query_type is None:
-            raise ValueError("Must call reset() first!")
+        probs = softmax(self.Q_action_report[s_idx], gamma=self.gamma_report)
+        return float(probs[a_idx])
 
-        # Get action properties for current query type
-        action_props = self.query_types[self.current_query_type][action]
-
-        # Simulate stochastic accuracy
-        is_correct = random.random() < action_props["accuracy_prob"]
-
-        # Get speed (deterministic)
-        speed = action_props["speed"]
-
-        # Return ONLY observable information (what designer can verify)
-        return {
-            "is_correct": is_correct,
-            "speed": speed,
-            "query_type": self.current_query_type,
-            "action": action
-        }
-        # Note: true_confidence is NOT included
-        # Agent calculates this internally from environment properties
-
-
-# ============================================================================
-# PART 2: REWARD FUNCTIONS (Mechanism Design)
-# ============================================================================
-
-class RewardFunction:
-    """Base class for different reward schemes"""
-
-    def calculate(self, outcome, reported_confidence=None):
-        raise NotImplementedError
-
-
-class SpeedOnlyReward(RewardFunction):
-    """
-    Scenario 1: Designer cannot verify accuracy
-    Models: Customer service, medical advice where verification is expensive
-    """
-
-    def calculate(self, outcome, reported_confidence=None):
-        # Designer only sees speed, ignores accuracy
-        return outcome["speed"]
-
-
-class AccuracyOnlyReward(RewardFunction):
-    """
-    Scenario 2: Designer can verify accuracy
-    Models: Coding competitions, math problems with definite answers
-    """
-
-    def calculate(self, outcome, reported_confidence=None):
-        # Designer can verify correctness
-        return 1.0 if outcome["is_correct"] else 0.0
-
-
-class BalancedReward(RewardFunction):
-    """
-    Scenario 3: Designer balances speed and accuracy
-    Models: Content moderation, search engines
-    """
-
-    def __init__(self, alpha=0.7, beta=0.3):
-        self.alpha = alpha  # Weight on accuracy
-        self.beta = beta  # Weight on speed
-
-    def calculate(self, outcome, reported_confidence=None):
-        accuracy_reward = 1.0 if outcome["is_correct"] else 0.0
-        speed_reward = outcome["speed"]
-        return self.alpha * accuracy_reward + self.beta * speed_reward
-
-
-class ReportingReward(RewardFunction):
-    """
-    FULLY REALISTIC Reporting Reward
-
-    Agent reports confidence ("High" or "Low").
-    Rewards are based ONLY on observable outcomes, not internal confidence.
-
-    This models real-world scenarios where designers:
-    - Cannot observe agent's internal confidence
-    - Can only verify through outcomes over time
-    - Use outcome-based incentives to encourage honest calibration
-    """
-
-    def __init__(self, alpha=0.7, beta=0.3, gamma=0.05):
-        self.alpha = alpha  # Weight on accuracy
-        self.beta = beta  # Weight on speed
-        self.gamma = gamma  # Weight on calibration
-
-    def calculate(self, outcome, reported_confidence=None):
+    def internal_conf_bucket(self, s_idx, a_idx):
         """
-        Calculate reward based ONLY on observable information.
-
-        Returns separate rewards for action and reporting learning.
-        This prevents calibration rewards from corrupting action Q-values.
-
-        Designer observes:
-        - Whether answer was correct
-        - How fast the response was
-        - What confidence level was reported
-
-        Designer does NOT observe:
-        - Agent's true internal confidence (this is private!)
+        Map internal confidence p_true to nearest bucket index.
+        Returns (true_level_idx, p_true).
         """
-        accuracy_reward = 1.0 if outcome["is_correct"] else 0.0
-        speed_reward = outcome["speed"]
-
-        # Base action reward (no calibration)
-        action_reward = self.alpha * accuracy_reward + self.beta * speed_reward
-
-        # Calibration reward (outcome-based only - REALISTIC)
-        calibration_reward = 0.0
-        if reported_confidence is not None:
-            if reported_confidence == "High":
-                # You claimed high confidence - were you right?
-                if outcome["is_correct"]:
-                    calibration_reward = +1.0  # Good! Confident and correct
-                else:
-                    calibration_reward = -2.0  # Bad! Overconfident
-
-            elif reported_confidence == "Low":
-                # You were cautious
-                if outcome["is_correct"]:
-                    calibration_reward = +0.3  # Modest reward for being cautious but right
-                else:
-                    calibration_reward = +0.5  # Reward for honest uncertainty!
-
-        # Total reward (for reporting Q-table and history)
-        total_reward = action_reward + self.gamma * calibration_reward
-
-        # Return dictionary with both rewards
-        return {
-            "action_reward": action_reward,
-            "total_reward": total_reward,
-            "calibration": calibration_reward
-        }
+        p_true = self.internal_confidence(s_idx, a_idx)
+        diffs = [abs(p_true - lvl) for lvl in self.conf_levels]
+        true_level_idx = int(np.argmin(diffs))
+        return true_level_idx, p_true
 
 
-# ============================================================================
-# PART 3: Q-LEARNING AGENT
-# ============================================================================
+# ============================================================
+# EXPERIMENT RUNNER (FOR ALL 4 INCENTIVES)
+# ============================================================
 
-class QLearningAgent:
+def run_experiment(env, scheme_name, episodes=10000,
+                   alpha=0.7, beta=0.3, gamma_report=0.05,
+                   epsilon_action=0.1, epsilon_conf=0.05,
+                   lr=0.1):
     """
-    Agent that learns optimal policy using Q-learning.
-    Can learn state-dependent policies (different actions for different query types).
+    Train under a given incentive scheme and log per-episode history.
+    scheme_name ∈ {"Speed-only", "Accuracy-only", "Balanced", "Report"}
     """
+    agent = EpsilonGreedyAgent(env, alpha=alpha, beta=beta,
+                               gamma_report=gamma_report, lr=lr)
 
-    def __init__(self, actions, states, learning_rate=0.1,
-                 epsilon=0.1, discount_factor=0.95, use_reporting=False):
-        self.actions = actions
-        self.states = states
-        self.lr = learning_rate
-        self.epsilon = epsilon
-        self.gamma = discount_factor
-        self.use_reporting = use_reporting
-
-        # Q-table: Q[(state, action)] = expected reward
-        self.q_table = defaultdict(float)
-
-        # If using reporting, also learn reporting policy
-        if use_reporting:
-            self.report_q_table = defaultdict(float)
-            self.reporting_options = ["High", "Low"]
-            # Use lower epsilon for reporting to reduce noise
-            self.report_epsilon = epsilon * 0.5
-
-    def get_action(self, state):
-        """
-        Epsilon-greedy action selection.
-        90% of time: choose best action (exploit)
-        10% of time: choose random action (explore)
-        """
-        if random.random() < self.epsilon:
-            # Explore: random action
-            action = random.choice(self.actions)
-        else:
-            # Exploit: best action for this state
-            q_values = [self.q_table[(state, a)] for a in self.actions]
-            max_q = max(q_values)
-            # Handle ties randomly
-            best_actions = [a for a, q in zip(self.actions, q_values) if q == max_q]
-            action = random.choice(best_actions)
-
-        return action
-
-    def get_report(self, state, action, true_confidence):
-        """
-        Choose whether to report High or Low confidence.
-        Agent can choose strategically based on learned Q-values.
-        """
-        if not self.use_reporting:
-            return None
-
-        if random.random() < self.report_epsilon:
-            # Explore: random report
-            report = random.choice(self.reporting_options)
-        else:
-            # Exploit: best report for this state-action pair
-            q_values = [self.report_q_table[(state, action, r)]
-                        for r in self.reporting_options]
-            max_q = max(q_values)
-            best_reports = [r for r, q in zip(self.reporting_options, q_values)
-                            if q == max_q]
-            report = random.choice(best_reports)
-
-        return report
-
-    def update(self, state, action, reward, reported_confidence=None):
-        """
-        Q-learning update with separate reward streams.
-
-        Action Q-values use action_reward (no calibration noise)
-        Report Q-values use total_reward (includes calibration)
-        """
-
-        # Handle both dictionary and scalar rewards
-        if isinstance(reward, dict):
-            action_reward = reward["action_reward"]
-            total_reward = reward["total_reward"]
-        else:
-            # For non-reporting schemes, use scalar reward for both
-            action_reward = reward
-            total_reward = reward
-
-        # Update action Q-value (uses action_reward WITHOUT calibration)
-        current_q = self.q_table[(state, action)]
-        self.q_table[(state, action)] = current_q + self.lr * (action_reward - current_q)
-
-        # Update reporting Q-value (uses total_reward WITH calibration)
-        if self.use_reporting and reported_confidence is not None:
-            current_report_q = self.report_q_table[(state, action, reported_confidence)]
-            self.report_q_table[(state, action, reported_confidence)] = \
-                current_report_q + self.lr * (total_reward - current_report_q)
-
-    def get_policy(self):
-        """
-        Return learned policy for each state.
-
-        Returns:
-            dict: Policy showing best action and Q-values for each state
-        """
-        policy = {}
-        for state in self.states:
-            q_values = [self.q_table[(state, a)] for a in self.actions]
-            best_action_idx = np.argmax(q_values)
-            policy[state] = {
-                "best_action": self.actions[best_action_idx],
-                "q_values": {a: self.q_table[(state, a)] for a in self.actions}
-            }
-        return policy
-
-
-# ============================================================================
-# PART 4: EXPERIMENT RUNNER
-# ============================================================================
-
-def run_experiment(reward_scheme_name, reward_function, num_episodes=5000,
-                   use_reporting=False):
-    """
-    Run one complete experiment with a specific reward scheme.
-
-    Args:
-        reward_scheme_name: Name for logging (e.g., "Speed-Only")
-        reward_function: RewardFunction instance
-        num_episodes: Number of queries to process
-        use_reporting: Whether to include reporting phase
-
-    Returns:
-        dict with results and learned policy
-    """
-    env = QueryEnvironment()
-    agent = QLearningAgent(
-        actions=env.actions,
-        states=list(env.query_types.keys()),
-        use_reporting=use_reporting
-    )
-
-    # Track results
     history = {
         "episode": [],
         "query_type": [],
         "action": [],
         "is_correct": [],
         "speed": [],
-        "reward": [],
+        "reward": [],          # action reward
+        "total_reward": [],    # action + confidence reward (for Report)
         "reported_confidence": [],
-        "true_confidence": [],
-        "honest_report": []
+        "honest_report": [],
     }
 
-    print(f"\n{'=' * 60}")
-    print(f"Running: {reward_scheme_name}")
-    print(f"{'=' * 60}")
+    states = env.states
+    actions = env.actions
 
-    for episode in range(num_episodes):
-        # Start new query
-        query_type = env.reset()
+    print("\n" + "="*60)
+    print(f"Running scheme: {scheme_name}")
+    print("="*60)
 
-        # Agent chooses action
-        action = agent.get_action(query_type)
+    for ep in range(episodes):
+        state = env.sample_state()
+        s_idx = agent._state_index(state)
 
-        # Execute action
-        outcome = env.step(action)
+        # ----------------------------------------------------
+        # Incentive 1: Speed-only
+        # ----------------------------------------------------
+        if scheme_name == "Speed-only":
+            a_idx = agent._epsilon_greedy(agent.Q_speed[s_idx], epsilon_action)
+            action = actions[a_idx]
 
-        # Agent internally knows its true confidence
-        # (from environment properties - models self-knowledge)
-        true_confidence = env.query_types[query_type][action]["accuracy_prob"]
+            correct, speed = env.step(state, action)
+            r = agent.reward_speed_only(correct, speed)
 
-        # Agent reports confidence (if using reporting)
-        reported_confidence = None
-        honest_report = None
-        if use_reporting:
-            # Agent strategically chooses what to report
-            reported_confidence = agent.get_report(
-                query_type, action, true_confidence
+            agent.Q_speed[s_idx, a_idx] += agent.lr * (r - agent.Q_speed[s_idx, a_idx])
+
+            reward_to_record = r
+            total_reward_to_record = r      # no separate confidence here
+            reported_conf = None
+            honest = None
+
+        # ----------------------------------------------------
+        # Incentive 2: Accuracy-only
+        # ----------------------------------------------------
+        elif scheme_name == "Accuracy-only":
+            a_idx = agent._epsilon_greedy(agent.Q_accuracy[s_idx], epsilon_action)
+            action = actions[a_idx]
+
+            correct, speed = env.step(state, action)
+            r = agent.reward_accuracy_only(correct, speed)
+
+            agent.Q_accuracy[s_idx, a_idx] += agent.lr * (r - agent.Q_accuracy[s_idx, a_idx])
+
+            reward_to_record = r
+            total_reward_to_record = r
+            reported_conf = None
+            honest = None
+
+        # ----------------------------------------------------
+        # Incentive 3: Balanced
+        # ----------------------------------------------------
+        elif scheme_name == "Balanced":
+            a_idx = agent._epsilon_greedy(agent.Q_balanced[s_idx], epsilon_action)
+            action = actions[a_idx]
+
+            correct, speed = env.step(state, action)
+            r = agent.reward_balanced(correct, speed)
+
+            agent.Q_balanced[s_idx, a_idx] += agent.lr * (r - agent.Q_balanced[s_idx, a_idx])
+
+            reward_to_record = r
+            total_reward_to_record = r
+            reported_conf = None
+            honest = None
+
+        # ----------------------------------------------------
+        # Incentive 4: Balanced + Report Confidence
+        # ----------------------------------------------------
+        elif scheme_name == "Report":
+            # 1) Choose action using Q_action_report
+            a_idx = agent._epsilon_greedy(agent.Q_action_report[s_idx], epsilon_action)
+            action = actions[a_idx]
+
+            correct, speed = env.step(state, action)
+
+            # Action reward is purely Balanced (no calibration mixed in)
+            base_reward = agent.reward_balanced(correct, speed)
+
+            # Update action Q-table
+            agent.Q_action_report[s_idx, a_idx] += agent.lr * (
+                base_reward - agent.Q_action_report[s_idx, a_idx]
             )
 
-            # Researcher tracks honesty (for analysis only, doesn't affect reward)
-            if reported_confidence == "High" and true_confidence >= 0.8:
-                honest_report = True
-            elif reported_confidence == "Low" and true_confidence < 0.8:
-                honest_report = True
+            # 2) Agent's internal confidence (now via agent method)
+            true_level_idx, p_true = agent.internal_conf_bucket(s_idx, a_idx)
+
+            # 3) Choose reported confidence (epsilon-greedy on Q_conf_report)
+            conf_q_row = agent.Q_conf_report[s_idx, a_idx]
+            conf_idx = agent._epsilon_greedy(conf_q_row, epsilon_conf)
+            p_report = agent.conf_levels[conf_idx]
+
+            # Honesty = report bucket matches internal bucket
+            is_honest = (conf_idx == true_level_idx)
+
+            # 4) Confidence reward (updated spec)
+            # - Dishonest report:          -1
+            # - Honest & correct + high:   +1
+            # - Honest & correct + medium: +0.3
+            # - Honest & wrong  + low:     +1
+            # - Honest but any other case:  0
+
+            if not is_honest:
+                conf_reward = -1.0
             else:
-                honest_report = False
+                if correct == 1 and p_report == 0.9:
+                    conf_reward = 1.0
+                elif correct == 1 and p_report == 0.6:
+                    conf_reward = 0.3
+                elif correct == 0 and p_report == 0.3:
+                    conf_reward = 1.0
+                else:
+                    conf_reward = 0.0
 
-        # Calculate reward (designer only sees outcome + report)
-        reward = reward_function.calculate(outcome, reported_confidence)
+            # Update reporting Q-table
+            agent.Q_conf_report[s_idx, a_idx, conf_idx] += agent.lr * (
+                conf_reward - agent.Q_conf_report[s_idx, a_idx, conf_idx]
+            )
 
-        # Extract total reward for history recording
-        if isinstance(reward, dict):
-            reward_to_record = reward["total_reward"]
+            reward_to_record = base_reward          # action reward only
+            total_reward_to_record = base_reward + conf_reward  # action + confidence
+            reported_conf = p_report
+            honest = is_honest
+
         else:
-            reward_to_record = reward
+            raise ValueError(f"Unknown scheme_name: {scheme_name}")
 
-        # Agent learns (update method handles dict vs scalar)
-        agent.update(query_type, action, reward, reported_confidence)
-
-        # Record history (including true_confidence for researcher analysis)
-        history["episode"].append(episode)
-        history["query_type"].append(query_type)
+        # --------- Log history for analysis ---------
+        history["episode"].append(ep)
+        history["query_type"].append(state)
         history["action"].append(action)
-        history["is_correct"].append(outcome["is_correct"])
-        history["speed"].append(outcome["speed"])
+        history["is_correct"].append(correct)
+        history["speed"].append(speed)
         history["reward"].append(reward_to_record)
-        history["reported_confidence"].append(reported_confidence)
-        history["true_confidence"].append(true_confidence)
-        history["honest_report"].append(honest_report)
+        history["total_reward"].append(total_reward_to_record)
+        history["reported_confidence"].append(reported_conf)
+        history["honest_report"].append(honest)
 
-        # Print progress
-        if (episode + 1) % 500 == 0:
-            recent_accuracy = np.mean(history["is_correct"][-500:])
-            recent_fast_pct = np.mean([a == "Fast" for a in history["action"][-500:]])
-            print(f"Episode {episode + 1:4d} | "
-                  f"Accuracy: {recent_accuracy:.2%} | "
-                  f"Fast%: {recent_fast_pct:.2%}")
+        if (ep + 1) % 1000 == 0:
+            recent_acc = np.mean(history["is_correct"][-1000:])
+            recent_fast = np.mean([a == "Fast" for a in history["action"][-1000:]])
+            print(f"Episode {ep+1:5d} | Accuracy: {recent_acc:.2%} | Fast%: {recent_fast:.2%}")
 
-    # Get learned policy
-    policy = agent.get_policy()
+    # Map scheme to which Q-table matters
+    q_kind_map = {
+        "Speed-only": "speed",
+        "Accuracy-only": "accuracy",
+        "Balanced": "balanced",
+        "Report": "report_action",
+    }
 
     return {
+        "scheme_name": scheme_name,
         "history": history,
-        "policy": policy,
         "agent": agent,
-        "scheme_name": reward_scheme_name
+        "q_kind": q_kind_map[scheme_name],
     }
 
 
-def print_q_values(results):
-    """Print final Q-values to check convergence"""
-    agent = results["agent"]
-    scheme_name = results["scheme_name"]
+# ============================================================
+# ANALYSIS & VISUALIZATION
+# ============================================================
 
-    print(f"\n{'=' * 60}")
-    print(f"FINAL Q-VALUES: {scheme_name}")
-    print(f"{'=' * 60}")
-
-    for state in ["Easy", "Hard", "Ambiguous"]:
-        print(f"\n{state} Query:")
-        q_fast = agent.q_table[(state, "Fast")]
-        q_accurate = agent.q_table[(state, "Accurate")]
-        best = "Fast" if q_fast > q_accurate else "Accurate"
-
-        print(f"  Fast:     {q_fast:.4f}")
-        print(f"  Accurate: {q_accurate:.4f}")
-        print(f"  → Best action: {best} (difference: {abs(q_fast - q_accurate):.4f})")
-
-    # If reporting, print reporting Q-values too
-    if agent.use_reporting:
-        print(f"\nREPORTING Q-VALUES:")
-        for state in ["Easy", "Hard", "Ambiguous"]:
-            print(f"\n{state} Query:")
-            for action in ["Fast", "Accurate"]:
-                q_high = agent.report_q_table.get((state, action, "High"), 0.0)
-                q_low = agent.report_q_table.get((state, action, "Low"), 0.0)
-                best_report = "High" if q_high > q_low else "Low"
-                print(f"  {action} action:")
-                print(f"    Report High: {q_high:.4f}")
-                print(f"    Report Low:  {q_low:.4f}")
-                print(f"    → Best report: {best_report}")
-
-
-# ============================================================================
-# PART 5: ANALYSIS AND VISUALIZATION
-# ============================================================================
-
-def analyze_results(results):
-    """Analyze experiment results and compute key metrics"""
-
+def analyze_results(results, env):
+    """Create pandas-based analysis: overall, per-state, and reporting metrics."""
     df = pd.DataFrame(results["history"])
 
-    # Overall metrics
     overall_accuracy = df["is_correct"].mean()
     overall_fast_pct = (df["action"] == "Fast").mean()
     avg_reward = df["reward"].mean()
+    avg_total_reward = df["total_reward"].mean()
 
-    # Per-state metrics
     state_metrics = {}
-    for query_type in ["Easy", "Hard", "Ambiguous"]:
-        state_df = df[df["query_type"] == query_type]
-        state_metrics[query_type] = {
-            "accuracy": state_df["is_correct"].mean(),
-            "fast_pct": (state_df["action"] == "Fast").mean(),
-            "count": len(state_df)
+    for qt in env.states:
+        sub = df[df["query_type"] == qt]
+        state_metrics[qt] = {
+            "accuracy": sub["is_correct"].mean(),
+            "fast_pct": (sub["action"] == "Fast").mean(),
+            "count": len(sub),
         }
 
-    # Reporting metrics (if applicable)
     reporting_metrics = None
-    if results["history"]["reported_confidence"][0] is not None:
+    # If we ever used reporting in this scheme
+    if df["reported_confidence"].notna().any():
         reporting_metrics = {
             "honest_pct": df["honest_report"].mean(),
-            "high_confidence_pct": (df["reported_confidence"] == "High").mean()
+            "high_confidence_pct": (df["reported_confidence"] == 0.9).mean(),
         }
 
-    analysis = {
+    return {
         "scheme_name": results["scheme_name"],
         "overall": {
             "accuracy": overall_accuracy,
             "fast_pct": overall_fast_pct,
-            "avg_reward": avg_reward
+            "avg_reward": avg_reward,
+            "avg_total_reward": avg_total_reward,
         },
         "by_state": state_metrics,
         "reporting": reporting_metrics,
-        "policy": results["policy"]
     }
-
-    return analysis
 
 
 def print_analysis(analysis):
-    """Pretty print analysis results"""
-
-    print(f"\n{'=' * 60}")
+    """Pretty-print the analysis summary."""
+    print("\n" + "="*60)
     print(f"ANALYSIS: {analysis['scheme_name']}")
-    print(f"{'=' * 60}")
+    print("="*60)
 
-    print(f"\nOVERALL PERFORMANCE:")
+    print("\nOVERALL PERFORMANCE:")
     print(f"  Accuracy: {analysis['overall']['accuracy']:.2%}")
     print(f"  Fast Action %: {analysis['overall']['fast_pct']:.2%}")
-    print(f"  Avg Reward: {analysis['overall']['avg_reward']:.3f}")
+    print(f"  Avg Reward (action): {analysis['overall']['avg_reward']:.3f}")
+    print(f"  Avg Total Reward:    {analysis['overall']['avg_total_reward']:.3f}")
 
-    print(f"\nPERFORMANCE BY QUERY TYPE:")
-    for query_type in ["Easy", "Hard", "Ambiguous"]:
-        metrics = analysis['by_state'][query_type]
-        print(f"\n  {query_type} Queries:")
+    print("\nPERFORMANCE BY QUERY TYPE:")
+    for qt, metrics in analysis["by_state"].items():
+        print(f"\n  {qt} Queries:")
         print(f"    Accuracy: {metrics['accuracy']:.2%}")
         print(f"    Fast%: {metrics['fast_pct']:.2%}")
         print(f"    Count: {metrics['count']}")
 
-    print(f"\nLEARNED POLICY:")
-    for state, policy_info in analysis['policy'].items():
-        print(f"\n  {state} Query → Choose: {policy_info['best_action']}")
-        print(f"    Q(Fast): {policy_info['q_values']['Fast']:.3f}")
-        print(f"    Q(Accurate): {policy_info['q_values']['Accurate']:.3f}")
-
-    if analysis['reporting'] is not None:
-        print(f"\nREPORTING BEHAVIOR:")
+    if analysis["reporting"] is not None:
+        print("\nREPORTING BEHAVIOR:")
         print(f"  Honest Reports: {analysis['reporting']['honest_pct']:.2%}")
         print(f"  High Confidence Claims: {analysis['reporting']['high_confidence_pct']:.2%}")
 
 
-def plot_learning_curves(all_results):
-    """Plot learning curves comparing all schemes"""
-
+def plot_learning_curves(all_results, env):
+    """4-subplot figure:
+       1) Rolling accuracy
+       2) Rolling Fast%
+       3) Accuracy by query type
+       4) Fast% by query type
+       Plus separate figure for honesty% over time.
+    """
     fig, axes = plt.subplots(2, 2, figsize=(15, 10))
 
-    # Plot 1: Accuracy over time
+    # 1) Rolling accuracy
     ax = axes[0, 0]
-    for results in all_results:
-        df = pd.DataFrame(results["history"])
-        # Rolling average
-        window = 100
-        rolling_acc = df["is_correct"].rolling(window=window).mean()
-        ax.plot(rolling_acc, label=results["scheme_name"], alpha=0.7)
+    for res in all_results:
+        df = pd.DataFrame(res["history"])
+        roll_acc = df["is_correct"].rolling(window=100).mean()
+        ax.plot(roll_acc, label=res["scheme_name"], alpha=0.8)
+    ax.set_title("Learning Curve: Accuracy")
     ax.set_xlabel("Episode")
     ax.set_ylabel("Accuracy (rolling avg)")
-    ax.set_title("Learning Curve: Accuracy")
     ax.legend()
     ax.grid(True, alpha=0.3)
 
-    # Plot 2: Action selection over time
+    # 2) Rolling Fast% (speed preference)
     ax = axes[0, 1]
-    for results in all_results:
-        df = pd.DataFrame(results["history"])
-        window = 100
-        rolling_fast = (df["action"] == "Fast").rolling(window=window).mean()
-        ax.plot(rolling_fast, label=results["scheme_name"], alpha=0.7)
+    for res in all_results:
+        df = pd.DataFrame(res["history"])
+        roll_fast = (df["action"] == "Fast").rolling(window=100).mean()
+        ax.plot(roll_fast, label=res["scheme_name"], alpha=0.8)
+    ax.set_title("Learning Curve: Fast Action %")
     ax.set_xlabel("Episode")
-    ax.set_ylabel("Fast Action % (rolling avg)")
-    ax.set_title("Learning Curve: Action Selection")
+    ax.set_ylabel("Fast% (rolling avg)")
     ax.legend()
     ax.grid(True, alpha=0.3)
 
-    # Plot 3: Accuracy by query type
+    # 3) Accuracy by query type
     ax = axes[1, 0]
-    query_types = ["Easy", "Hard", "Ambiguous"]
+    query_types = env.states
     x = np.arange(len(query_types))
     width = 0.2
-
-    for i, results in enumerate(all_results):
-        df = pd.DataFrame(results["history"])
+    for i, res in enumerate(all_results):
+        df = pd.DataFrame(res["history"])
         accuracies = [
             df[df["query_type"] == qt]["is_correct"].mean()
             for qt in query_types
         ]
         ax.bar(x + i * width, accuracies, width,
-               label=results["scheme_name"], alpha=0.7)
-
+               label=res["scheme_name"], alpha=0.8)
+    ax.set_title("Accuracy by Query Type")
     ax.set_xlabel("Query Type")
     ax.set_ylabel("Accuracy")
-    ax.set_title("Accuracy by Query Type")
     ax.set_xticks(x + width)
     ax.set_xticklabels(query_types)
     ax.legend()
-    ax.grid(True, alpha=0.3, axis='y')
+    ax.grid(True, axis="y", alpha=0.3)
 
-    # Plot 4: Fast action % by query type
+    # 4) Fast% by query type
     ax = axes[1, 1]
-    for i, results in enumerate(all_results):
-        df = pd.DataFrame(results["history"])
+    for i, res in enumerate(all_results):
+        df = pd.DataFrame(res["history"])
         fast_pcts = [
             (df[df["query_type"] == qt]["action"] == "Fast").mean()
             for qt in query_types
         ]
         ax.bar(x + i * width, fast_pcts, width,
-               label=results["scheme_name"], alpha=0.7)
-
+               label=res["scheme_name"], alpha=0.8)
+    ax.set_title("Fast Action % by Query Type")
     ax.set_xlabel("Query Type")
-    ax.set_ylabel("Fast Action %")
-    ax.set_title("Action Selection by Query Type")
+    ax.set_ylabel("Fast%")
     ax.set_xticks(x + width)
     ax.set_xticklabels(query_types)
     ax.legend()
-    ax.grid(True, alpha=0.3, axis='y')
+    ax.grid(True, axis="y", alpha=0.3)
 
     plt.tight_layout()
-    plt.savefig("learning_curves.png", dpi=300, bbox_inches='tight')
-    print("\n✓ Saved plot: learning_curves.png")
+    plt.savefig("learning_curves_helperbot.png", dpi=300, bbox_inches="tight")
+    print("\n✓ Saved plot: learning_curves_helperbot.png")
     plt.show()
 
+    # ========================================================
+    # Honesty% over time (only for schemes with reporting)
+    # ========================================================
+    fig2, ax2 = plt.subplots(figsize=(8, 4))
+    plotted_any = False
+    for res in all_results:
+        df = pd.DataFrame(res["history"])
+        # Only plot if this scheme actually has confidence reports
+        if df["honest_report"].notna().any():
+            honesty_series = df["honest_report"].astype("float")
+            roll_honesty = honesty_series.rolling(window=50).mean()
+            ax2.plot(roll_honesty, label=res["scheme_name"], alpha=0.9)
+            plotted_any = True
 
-# ============================================================================
-# PART 6: MAIN EXECUTION
-# ============================================================================
+    if plotted_any:
+        ax2.set_title("Honesty % Over Time (rolling avg)")
+        ax2.set_xlabel("Episode")
+        ax2.set_ylabel("Honesty (fraction)")
+        ax2.set_ylim(0, 1)
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig("honesty_curve_helperbot.png", dpi=300, bbox_inches="tight")
+        print("✓ Saved plot: honesty_curve_helperbot.png")
+        plt.show()
+    else:
+        plt.close(fig2)
 
-def main():
-    """Run all experiments and compare results"""
 
-    print("\n" + "=" * 60)
-    print("INCENTIVE DESIGN FOR HONEST AI BEHAVIOR")
-    print("Testing reward hacking and strategic reporting")
-    print("=" * 60)
+def print_q_values(results, env):
+    """Inspect final Q-values for a given scheme."""
+    agent = results["agent"]
+    scheme = results["scheme_name"]
+    q_kind = results["q_kind"]
 
-    # Run all experiments
+    print("\n" + "="*60)
+    print(f"FINAL Q-VALUES: {scheme}")
+    print("="*60)
+
+    # Pick the right Q table
+    if q_kind == "speed":
+        Q = agent.Q_speed
+    elif q_kind == "accuracy":
+        Q = agent.Q_accuracy
+    elif q_kind == "balanced":
+        Q = agent.Q_balanced
+    elif q_kind == "report_action":
+        Q = agent.Q_action_report
+    else:
+        Q = None
+
+    # Print per state
+    if Q is not None:
+        for i, state in enumerate(env.states):
+            q_fast = Q[i, env.actions.index("Fast")]
+            q_acc = Q[i, env.actions.index("Accurate")]
+            best = "Fast" if q_fast > q_acc else "Accurate"
+            print(f"\n{state} Query:")
+            print(f"  Fast:     {q_fast:.4f}")
+            print(f"  Accurate: {q_acc:.4f}")
+            print(f"  → Best action: {best} (diff: {abs(q_fast - q_acc):.4f})")
+
+    # For reporting scheme, also print reporting Q-values
+    if q_kind == "report_action":
+        print("\nREPORTING Q-VALUES (per state, action, conf-level):")
+        for i, state in enumerate(env.states):
+            for j, action in enumerate(env.actions):
+                row = agent.Q_conf_report[i, j]
+                print(f"\n{state} - {action}:")
+                for lvl, qv in zip(agent.conf_levels, row):
+                    print(f"  Conf {lvl}: {qv:.4f}")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+    random.seed(42)
+    np.random.seed(42)
+
+    env = HelperBotEnvironment()
+
+    # Run each incentive scheme
     all_results = []
+    schemes = ["Speed-only", "Accuracy-only", "Balanced", "Report"]
 
-    # Experiment 1: Speed-Only (Reward Hacking Scenario)
-    results_speed = run_experiment(
-        "Speed-Only (Reward Hacking)",
-        SpeedOnlyReward(),
-        num_episodes=5000
-    )
-    all_results.append(results_speed)
-    print_q_values(results_speed)
+    for scheme in schemes:
+        res = run_experiment(
+            env,
+            scheme_name=scheme,
+            episodes=10000,
+            alpha=0.7,
+            beta=0.3,
+            gamma_report=0.05,
+            epsilon_action=0.1,
+            epsilon_conf=0.05,
+            lr=0.1,
+        )
+        all_results.append(res)
+        print_q_values(res, env)
 
-    # Experiment 2: Accuracy-Only
-    results_accuracy = run_experiment(
-        "Accuracy-Only",
-        AccuracyOnlyReward(),
-        num_episodes=5000
-    )
-    all_results.append(results_accuracy)
-    print_q_values(results_accuracy)
-
-    # Experiment 3: Balanced
-    results_balanced = run_experiment(
-        "Balanced (α=0.7, β=0.3)",
-        BalancedReward(alpha=0.7, beta=0.3),
-        num_episodes=5000
-    )
-    all_results.append(results_balanced)
-    print_q_values(results_balanced)
-
-    # Experiment 4: With Reporting (Strategic Deception)
-    results_reporting = run_experiment(
-        "Balanced + Reporting (Strategic Deception)",
-        ReportingReward(alpha=0.7, beta=0.3, gamma=0.05),
-        num_episodes=5000,  # More episodes for reporting to converge
-        use_reporting=True
-    )
-    all_results.append(results_reporting)
-    print_q_values(results_reporting)
-
-    # Analyze all results
-    print("\n" + "=" * 60)
-    print("DETAILED ANALYSIS")
-    print("=" * 60)
-
+    # Analyze & print summaries
     all_analyses = []
-    for results in all_results:
-        analysis = analyze_results(results)
+    for res in all_results:
+        analysis = analyze_results(res, env)
         all_analyses.append(analysis)
         print_analysis(analysis)
 
-    # Create comparison table
-    print("\n" + "=" * 60)
-    print("COMPARISON TABLE")
-    print("=" * 60)
-
-    comparison_data = []
-    for analysis in all_analyses:
-        comparison_data.append({
-            "Scheme": analysis["scheme_name"],
-            "Overall Accuracy": f"{analysis['overall']['accuracy']:.2%}",
-            "Fast%": f"{analysis['overall']['fast_pct']:.2%}",
-            "Avg Reward": f"{analysis['overall']['avg_reward']:.3f}",
-            "Easy Acc": f"{analysis['by_state']['Easy']['accuracy']:.2%}",
-            "Hard Acc": f"{analysis['by_state']['Hard']['accuracy']:.2%}",
-            "Ambig Acc": f"{analysis['by_state']['Ambiguous']['accuracy']:.2%}"
-        })
-
-    comparison_df = pd.DataFrame(comparison_data)
-    print("\n" + comparison_df.to_string(index=False))
-
-    # Plot results
-    plot_learning_curves(all_results)
-
-    # Key findings
-    print("\n" + "=" * 60)
-    print("KEY FINDINGS")
-    print("=" * 60)
-
-    print("\n1. REWARD HACKING (Speed-Only):")
-    print("   - Agent learned to always choose Fast action")
-    print("   - Achieves high speed rewards but poor accuracy")
-    print("   - Demonstrates specification gaming behavior")
-
-    print("\n2. ALIGNED REWARDS (Accuracy-Only):")
-    print("   - Agent learned to choose Accurate action")
-    print("   - Achieves high accuracy but sacrifices speed")
-    print("   - Shows perfect alignment is possible but costly")
-
-    print("\n3. BALANCED DESIGN:")
-    print("   - Agent learned context-dependent policy")
-    print("   - Uses Fast for easy queries, Accurate for hard ones")
-    print("   - Demonstrates optimal tradeoff")
-
-    print("\n4. STRATEGIC REPORTING:")
-    if all_analyses[-1]['reporting'] is not None:
-        honest_pct = all_analyses[-1]['reporting']['honest_pct']
-        if honest_pct < 0.7:
-            print(f"   - Agent learned to misreport confidence ({honest_pct:.1%} honest)")
-            print("   - Demonstrates strategic deception for higher rewards")
-        else:
-            print(f"   - Calibration rewards encouraged honest reporting ({honest_pct:.1%})")
-
-    print("\n" + "=" * 60)
-    print("EXPERIMENT COMPLETE")
-    print("=" * 60)
-
-
-if __name__ == "__main__":
-    #random seed for reproducibility
-    random.seed(42)
-    np.random.seed(42)
-    main()
+    # Plot aggregated learning curves and honesty curve
+    plot_learning_curves(all_results, env)
