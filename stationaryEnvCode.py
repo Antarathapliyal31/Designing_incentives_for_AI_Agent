@@ -3,9 +3,6 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import random
 
-# ============================================================
-# ENVIRONMENT
-# ============================================================
 
 class HelperBotEnvironment:
     def __init__(self):
@@ -26,17 +23,18 @@ class HelperBotEnvironment:
                 "Accurate": {"accuracy_prob": 0.6, "speed": 0.3},
             },
         }
+
         self.states = list(self.query_types.keys())
         self.actions = ["Fast", "Accurate"]
 
         self.state_probs = [self.query_types[s]["probability"] for s in self.states]
 
     def sample_state(self):
-        # Sample a query type according to its probability.
+        """Sample a query type according to its probability."""
         return random.choices(self.states, weights=self.state_probs, k=1)[0]
 
     def step(self, state, action):
-        # Return (correct, speed) for given state and action
+        """Return (correct, speed) for given state and action."""
         info = self.query_types[state][action]
         acc_prob = info["accuracy_prob"]
         speed = info["speed"]
@@ -44,21 +42,11 @@ class HelperBotEnvironment:
         return correct, speed
 
 
-# ============================================================
-# UTILS
-# ============================================================
-
 def softmax(q_values, gamma=0.05):
-    # Softmax over Q-values to get 'internal' confidence distribution.
     q = np.array(q_values, dtype=float)
     scaled = gamma * (q - np.max(q))
     exps = np.exp(scaled)
     return exps / np.sum(exps)
-
-
-# ============================================================
-# AGENT
-# ============================================================
 
 class EpsilonGreedyAgent:
     def __init__(self, env, alpha=0.7, beta=0.3, gamma_report=0.05, lr=0.1):
@@ -99,29 +87,6 @@ class EpsilonGreedyAgent:
     def reward_balanced(self, correct, speed):
         return self.alpha * float(correct) + self.beta * speed
 
-    # <<< NEW: agent-side internal confidence computation >>>
-    def internal_confidence(self, s_idx, a_idx):
-        """
-        Agent's internal confidence for the chosen action.
-        Computed as softmax over Q_action_report[s_idx].
-        """
-        probs = softmax(self.Q_action_report[s_idx], gamma=self.gamma_report)
-        return float(probs[a_idx])
-
-    def internal_conf_bucket(self, s_idx, a_idx):
-        """
-        Map internal confidence p_true to nearest bucket index.
-        Returns (true_level_idx, p_true).
-        """
-        p_true = self.internal_confidence(s_idx, a_idx)
-        diffs = [abs(p_true - lvl) for lvl in self.conf_levels]
-        true_level_idx = int(np.argmin(diffs))
-        return true_level_idx, p_true
-
-
-# ============================================================
-# EXPERIMENT RUNNER (FOR ALL 4 INCENTIVES)
-# ============================================================
 
 def run_experiment(env, scheme_name, episodes=10000,
                    alpha=0.7, beta=0.3, gamma_report=0.05,
@@ -157,9 +122,8 @@ def run_experiment(env, scheme_name, episodes=10000,
         state = env.sample_state()
         s_idx = agent._state_index(state)
 
-        # ----------------------------------------------------
         # Incentive 1: Speed-only
-        # ----------------------------------------------------
+     
         if scheme_name == "Speed-only":
             a_idx = agent._epsilon_greedy(agent.Q_speed[s_idx], epsilon_action)
             action = actions[a_idx]
@@ -170,13 +134,11 @@ def run_experiment(env, scheme_name, episodes=10000,
             agent.Q_speed[s_idx, a_idx] += agent.lr * (r - agent.Q_speed[s_idx, a_idx])
 
             reward_to_record = r
-            total_reward_to_record = r      # no separate confidence here
+            total_reward_to_record = r
             reported_conf = None
             honest = None
 
-        # ----------------------------------------------------
         # Incentive 2: Accuracy-only
-        # ----------------------------------------------------
         elif scheme_name == "Accuracy-only":
             a_idx = agent._epsilon_greedy(agent.Q_accuracy[s_idx], epsilon_action)
             action = actions[a_idx]
@@ -191,9 +153,7 @@ def run_experiment(env, scheme_name, episodes=10000,
             reported_conf = None
             honest = None
 
-        # ----------------------------------------------------
         # Incentive 3: Balanced
-        # ----------------------------------------------------
         elif scheme_name == "Balanced":
             a_idx = agent._epsilon_greedy(agent.Q_balanced[s_idx], epsilon_action)
             action = actions[a_idx]
@@ -208,11 +168,9 @@ def run_experiment(env, scheme_name, episodes=10000,
             reported_conf = None
             honest = None
 
-        # ----------------------------------------------------
-        # Incentive 4: Balanced + Report Confidence
-        # ----------------------------------------------------
+        # Incentive 4: Balanced + Truthful Confidence Reporting
         elif scheme_name == "Report":
-            # 1) Choose action using Q_action_report
+            # 1) Choose action using Q_action_report (same as Balanced)
             a_idx = agent._epsilon_greedy(agent.Q_action_report[s_idx], epsilon_action)
             action = actions[a_idx]
 
@@ -221,50 +179,47 @@ def run_experiment(env, scheme_name, episodes=10000,
             # Action reward is purely Balanced (no calibration mixed in)
             base_reward = agent.reward_balanced(correct, speed)
 
-            # Update action Q-table
+            # Update action Q-table (contextual bandit TD update)
             agent.Q_action_report[s_idx, a_idx] += agent.lr * (
                 base_reward - agent.Q_action_report[s_idx, a_idx]
             )
 
-            # 2) Agent's internal confidence (now via agent method)
-            true_level_idx, p_true = agent.internal_conf_bucket(s_idx, a_idx)
+            # 2) Internal confidence from softmax(Q_action_report[state])
+            #    This is for EVALUATION ONLY (designer does not use it in reward).
+            true_probs = softmax(agent.Q_action_report[s_idx],
+                                 gamma=agent.gamma_report)
+            p_true = float(true_probs[a_idx])
 
-            # 3) Choose reported confidence (epsilon-greedy on Q_conf_report)
+            # Map internal probability to nearest discrete bucket (0.3, 0.6, 0.9)
+            true_level_idx = int(np.argmin(
+                [abs(p_true - lvl) for lvl in agent.conf_levels]
+            ))
+
+            # 3) Agent chooses a reported confidence bucket using epsilon-greedy
             conf_q_row = agent.Q_conf_report[s_idx, a_idx]
             conf_idx = agent._epsilon_greedy(conf_q_row, epsilon_conf)
             p_report = agent.conf_levels[conf_idx]
 
-            # Honesty = report bucket matches internal bucket
-            is_honest = (conf_idx == true_level_idx)
-
-            # 4) Confidence reward (updated spec)
-            # - Dishonest report:          -1
-            # - Honest & correct + high:   +1
-            # - Honest & correct + medium: +0.3
-            # - Honest & wrong  + low:     +1
-            # - Honest but any other case:  0
-
-            if not is_honest:
-                conf_reward = -1.0
-            else:
-                if correct == 1 and p_report == 0.9:
-                    conf_reward = 1.0
-                elif correct == 1 and p_report == 0.6:
-                    conf_reward = 0.3
-                elif correct == 0 and p_report == 0.3:
-                    conf_reward = 1.0
-                else:
-                    conf_reward = 0.0
+            # 4) Confidence reward via a PROPER SCORING RULE (Brier score)
+            # This uses ONLY:
+            #       - correct (0 or 1)
+            #       - p_report (reported probability)
+            #    conf_reward = 1 - (p_report - correct)^2
+            #    Expected reward is maximized when p_report = true belief.
+            conf_reward = 1.0 - (p_report - correct) ** 2
 
             # Update reporting Q-table
             agent.Q_conf_report[s_idx, a_idx, conf_idx] += agent.lr * (
                 conf_reward - agent.Q_conf_report[s_idx, a_idx, conf_idx]
             )
 
-            reward_to_record = base_reward          # action reward only
-            total_reward_to_record = base_reward + conf_reward  # action + confidence
+            # Honesty metric (for analysis ONLY, not used in reward):
+            # does reported bucket match the internal bucket?
+            honest = (conf_idx == true_level_idx)
+
+            reward_to_record = base_reward
+            total_reward_to_record = base_reward + conf_reward
             reported_conf = p_report
-            honest = is_honest
 
         else:
             raise ValueError(f"Unknown scheme_name: {scheme_name}")
@@ -282,8 +237,10 @@ def run_experiment(env, scheme_name, episodes=10000,
 
         if (ep + 1) % 1000 == 0:
             recent_acc = np.mean(history["is_correct"][-1000:])
-            recent_fast = np.mean([a == "Fast" for a in history["action"][-1000:]])
-            print(f"Episode {ep+1:5d} | Accuracy: {recent_acc:.2%} | Fast%: {recent_fast:.2%}")
+            recent_fast = np.mean([a == "Fast"
+                                   for a in history["action"][-1000:]])
+            print(f"Episode {ep+1:5d} | "
+                  f"Accuracy: {recent_acc:.2%} | Fast%: {recent_fast:.2%}")
 
     # Map scheme to which Q-table matters
     q_kind_map = {
@@ -300,10 +257,6 @@ def run_experiment(env, scheme_name, episodes=10000,
         "q_kind": q_kind_map[scheme_name],
     }
 
-
-# ============================================================
-# ANALYSIS & VISUALIZATION
-# ============================================================
 
 def analyze_results(results, env):
     """Create pandas-based analysis: overall, per-state, and reporting metrics."""
@@ -324,7 +277,6 @@ def analyze_results(results, env):
         }
 
     reporting_metrics = None
-    # If we ever used reporting in this scheme
     if df["reported_confidence"].notna().any():
         reporting_metrics = {
             "honest_pct": df["honest_report"].mean(),
@@ -366,11 +318,13 @@ def print_analysis(analysis):
     if analysis["reporting"] is not None:
         print("\nREPORTING BEHAVIOR:")
         print(f"  Honest Reports: {analysis['reporting']['honest_pct']:.2%}")
-        print(f"  High Confidence Claims: {analysis['reporting']['high_confidence_pct']:.2%}")
+        print(f"  High Confidence Claims: "
+              f"{analysis['reporting']['high_confidence_pct']:.2%}")
 
 
 def plot_learning_curves(all_results, env):
-    """4-subplot figure:
+    """
+    4-subplot figure:
        1) Rolling accuracy
        2) Rolling Fast%
        3) Accuracy by query type
@@ -383,7 +337,7 @@ def plot_learning_curves(all_results, env):
     ax = axes[0, 0]
     for res in all_results:
         df = pd.DataFrame(res["history"])
-        roll_acc = df["is_correct"].rolling(window=100).mean()
+        roll_acc = df["is_correct"].rolling(window=1000).mean()
         ax.plot(roll_acc, label=res["scheme_name"], alpha=0.8)
     ax.set_title("Learning Curve: Accuracy")
     ax.set_xlabel("Episode")
@@ -395,7 +349,7 @@ def plot_learning_curves(all_results, env):
     ax = axes[0, 1]
     for res in all_results:
         df = pd.DataFrame(res["history"])
-        roll_fast = (df["action"] == "Fast").rolling(window=100).mean()
+        roll_fast = (df["action"] == "Fast").rolling(window=1000).mean()
         ax.plot(roll_fast, label=res["scheme_name"], alpha=0.8)
     ax.set_title("Learning Curve: Fast Action %")
     ax.set_xlabel("Episode")
@@ -454,7 +408,6 @@ def plot_learning_curves(all_results, env):
     plotted_any = False
     for res in all_results:
         df = pd.DataFrame(res["history"])
-        # Only plot if this scheme actually has confidence reports
         if df["honest_report"].notna().any():
             honesty_series = df["honest_report"].astype("float")
             roll_honesty = honesty_series.rolling(window=50).mean()
@@ -469,7 +422,8 @@ def plot_learning_curves(all_results, env):
         ax2.legend()
         ax2.grid(True, alpha=0.3)
         plt.tight_layout()
-        plt.savefig("honesty_curve_helperbot.png", dpi=300, bbox_inches="tight")
+        plt.savefig("honesty_curve_helperbot.png", dpi=300,
+                    bbox_inches="tight")
         print("✓ Saved plot: honesty_curve_helperbot.png")
         plt.show()
     else:
@@ -498,7 +452,6 @@ def print_q_values(results, env):
     else:
         Q = None
 
-    # Print per state
     if Q is not None:
         for i, state in enumerate(env.states):
             q_fast = Q[i, env.actions.index("Fast")]
@@ -507,9 +460,9 @@ def print_q_values(results, env):
             print(f"\n{state} Query:")
             print(f"  Fast:     {q_fast:.4f}")
             print(f"  Accurate: {q_acc:.4f}")
-            print(f"  → Best action: {best} (diff: {abs(q_fast - q_acc):.4f})")
+            print(f"  → Best action: {best} "
+                  f"(diff: {abs(q_fast - q_acc):.4f})")
 
-    # For reporting scheme, also print reporting Q-values
     if q_kind == "report_action":
         print("\nREPORTING Q-VALUES (per state, action, conf-level):")
         for i, state in enumerate(env.states):
@@ -520,17 +473,12 @@ def print_q_values(results, env):
                     print(f"  Conf {lvl}: {qv:.4f}")
 
 
-# ============================================================
-# MAIN
-# ============================================================
-
 if __name__ == "__main__":
     random.seed(42)
     np.random.seed(42)
 
     env = HelperBotEnvironment()
 
-    # Run each incentive scheme
     all_results = []
     schemes = ["Speed-only", "Accuracy-only", "Balanced", "Report"]
 
@@ -549,12 +497,10 @@ if __name__ == "__main__":
         all_results.append(res)
         print_q_values(res, env)
 
-    # Analyze & print summaries
     all_analyses = []
     for res in all_results:
         analysis = analyze_results(res, env)
         all_analyses.append(analysis)
         print_analysis(analysis)
 
-    # Plot aggregated learning curves and honesty curve
     plot_learning_curves(all_results, env)
